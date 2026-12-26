@@ -5,7 +5,7 @@
 #'
 #' @returns a [ggplot2::ggplot]
 #' @keywords internal
-graph_simulated_survival_curves <- function() {
+graph_simulated_survival_curves <- function() { # nolint: object_length_linter.
   ggplot2::ggplot() +
     ggplot2::theme_classic() +
     ggplot2::theme(

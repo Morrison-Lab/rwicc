@@ -46,6 +46,7 @@ seroconversion_cumhaz_function <- function(
 #' @param ... arguments passed to [seroconversion_cumhaz_function()]
 #' @returns a numeric vector of survival probabilities
 #' @keywords internal
+# nolint next: object_length_linter.
 seroconversion_survival_function <- function(...) {
   exp(-seroconversion_cumhaz_function(...))
 }
@@ -58,6 +59,7 @@ seroconversion_survival_function <- function(...) {
 #'   [seroconversion_hazard_function()]
 #' @returns a numeric vector of density values
 #' @keywords internal
+# nolint next: object_length_linter.
 seroconversion_density_function <- function(...) {
   seroconversion_survival_function(...) *
     seroconversion_hazard_function(...)

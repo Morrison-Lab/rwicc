@@ -47,8 +47,6 @@ fit_uniform_model <- function(participant_level_data,
                               maxit = 1000,
                               tolerance = 1e-8,
                               n_imputations = 10) {
-  L <- R <- ID <- S_imputed <- O <- NULL
-
   # create a matrix to store the results from each imputed data set
   imputed_coef_ests <- matrix(
     nrow = n_imputations,
@@ -56,17 +54,16 @@ fit_uniform_model <- function(participant_level_data,
     dimnames = list(NULL, c("theta0", "theta1"))
   )
 
-  for (i in 1:n_imputations)
-  {
+  for (i in 1:n_imputations) {
     participant_level_data <- participant_level_data |>
       dplyr::mutate(
         S_imputed =
-          L +
-            stats::runif(
-              n = dplyr::n(),
-              min = 0,
-              max = (R - L) / lubridate::ddays(1)
-            )
+          .data$L +
+          stats::runif(
+            n = dplyr::n(),
+            min = 0,
+            max = (.data$R - .data$L) / lubridate::ddays(1)
+          )
       )
 
     obs_level_data <- obs_level_data |>
@@ -92,5 +89,5 @@ fit_uniform_model <- function(participant_level_data,
     imputed_coef_ests[i, ] <- stats::coef(phi_model_est_imputed)
   }
 
-  imputed_coef_ests_mean <- colMeans(imputed_coef_ests)
+  colMeans(imputed_coef_ests)
 }

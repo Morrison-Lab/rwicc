@@ -63,6 +63,7 @@
 #' @importFrom stats rbinom runif
 simulate_interval_censoring <- function(
   study_cohort_size = 4500,
+  # nolint next: object_length_linter.
   probability_of_ever_seroconverting = 0.05,
   n_at_risk = stats::rbinom(
     n = 1,
@@ -75,15 +76,10 @@ simulate_interval_censoring <- function(
   theta = c(0.986, -3.88),
   years_in_study = 10,
   max_scheduling_offset = 7,
+  # nolint next: object_length_linter.
   days_from_study_start_to_recruitment_end = 365,
   study_start_date = lubridate::ymd("2001-01-01")
 ) {
-  # this bit of code just removes some notes produced by check(); see
-  # https://r-pkgs.org/package-within.html?q=no%20visible%20binding#echo-a-working-package
-  ID <- E <- L <- R <- O <- Y <- S <- `exit date` <- `elapsed time` <-
-    `years from study start to sample date` <-
-    `years from study start to seroconversion` <- NULL
-
   # define p(Y=1|T=t):
   phi <- build_phi_function_from_coefs(theta)
 
@@ -104,38 +100,38 @@ simulate_interval_censoring <- function(
 
 
   # generate E (enrollment date), F (exit date), S (seroconversion date):
-  sim_participant_data <- dplyr::tibble(
-    "ID" = factor(seq_len(n_at_risk)),
-    "E" =
-      study_start_date +
+  sim_participant_data <-
+    dplyr::tibble(
+      "ID" = factor(seq_len(n_at_risk)),
+      "E" = study_start_date +
         lubridate::days(
           sample(
             x = 0:days_from_study_start_to_recruitment_end,
             size = n_at_risk,
             replace = TRUE
           )
-        ),
-    `exit date` = E + years_in_study * lubridate::days(365),
-    "years from study start to seroconversion" =
+        )
+    ) |>
+    dplyr::mutate(
+      `exit date` = .data$E + years_in_study * lubridate::days(365),
+      "years from study start to seroconversion" =
       seroconversion_inverse_survival_function(
         u = stats::runif(n = n_at_risk),
-        e = (E - study_start_date) / lubridate::ddays(365),
+        e = (.data$E - study_start_date) / lubridate::ddays(365),
         hazard_alpha = hazard_alpha,
         hazard_beta = hazard_beta
       ),
-    S = study_start_date +
+      S = study_start_date +
       .data$`years from study start to seroconversion` * 365
-    # note that this variable is rounded down at the day level; to compute T
-    # below we will use the non-rounded value from `years from study start to
-    # seroconversion`
-  )
+      # note that this variable is rounded down at the day level; to compute T
+      # below we will use the non-rounded value from `years from study start to
+      # seroconversion`
+    )
 
   sim_obs_data0 <- NULL
 
   # generate L, R:
-  for (i in rownames(sim_participant_data))
-  {
-    ID <- sim_participant_data[i, "ID", drop = TRUE]
+  for (i in rownames(sim_participant_data)) {
     E <- sim_participant_data[i, "E", drop = TRUE]
     S <- sim_participant_data[i, "S", drop = TRUE]
 
@@ -172,12 +168,11 @@ simulate_interval_censoring <- function(
         O = preconversion_obs_dates,
         .by = c("ID", "E", "R")
       ) |>
-      dplyr::filter(O <= R) |>
+      dplyr::filter(.data$O <= .data$R) |>
       dplyr::mutate(
-        `HIV status` =
-          if_else(O >= R, "HIV+", "HIV-") |>
-            factor() |>
-            stats::relevel(ref = "HIV-")
+        `HIV status` = if_else(.data$O >= .data$R, "HIV+", "HIV-") |>
+          factor() |>
+          stats::relevel(ref = "HIV-")
       ) |>
       dplyr::select(-"R")
 
@@ -190,7 +185,7 @@ simulate_interval_censoring <- function(
   # remove participants who wouldn't be diagnosed until after their their
   # followup period ends:
   sim_participant_data <- sim_participant_data |>
-    dplyr::filter(R <= `exit date`)
+    dplyr::filter(.data$R <= .data$`exit date`)
 
   # # generate O, Y:
   sim_obs_data <-
@@ -201,46 +196,38 @@ simulate_interval_censoring <- function(
         "years from study start to seroconversion"
       ),
       `Obs ID` = seq_along(post_seroconversion_obs_dates),
-      "O" = R + post_seroconversion_obs_dates
+      "O" = .data$R + post_seroconversion_obs_dates
     ) |>
     # everyone gets 10 years of observation, total, no longer how long they took
     # to seroconvert:
-    dplyr::filter(O <= `exit date`) |>
+    dplyr::filter(.data$O <= .data$`exit date`) |>
     dplyr::mutate(
       # we use relative times in order to calculate phi(t) with t = the elapsed
       # time from the exact moment of seroconversion until the date of testing
       # (we assume that all testing occurs at midnight at the beginning of the
       # scheduled day):
       "years from study start to sample date" =
-        (O - study_start_date) / lubridate::ddays(365),
-      "elapsed time" =
-        `years from study start to sample date` -
-          `years from study start to seroconversion`,
-      "Y" =
-        stats::rbinom(
-          size = 1,
-          n = dplyr::n(),
-          p = phi(`elapsed time`)
-          # could switch to rbernoulli here, but doing so would change a few of
-          # the generated values
-        ) |>
-          as.numeric(),
-      `MAA status` =
-        if_else(
-          Y == 1,
-          "MAA+",
-          "MAA-"
-        ) |>
-          factor(levels = c("MAA-", "MAA+"))
+      (.data$O - study_start_date) / lubridate::ddays(365),
+      "elapsed time" = .data$`years from study start to sample date` -
+      .data$`years from study start to seroconversion`,
+      "Y" = as.numeric(stats::rbinom(
+        size = 1,
+        n = dplyr::n(),
+        p = phi(.data$`elapsed time`)
+        # could switch to rbernoulli here, but doing so would change a few of
+        # the generated values
+      )),
+      `MAA status` = factor(
+        if_else(.data$Y == 1, "MAA+", "MAA-"),
+        levels = c("MAA-", "MAA+")
+      )
     )
 
   # remove variables not needed for analysis:
-  {
-    sim_participant_data <- sim_participant_data |>
-      dplyr::select("ID", "E", "L", "R", "S")
-    sim_obs_data <- sim_obs_data |>
-      dplyr::select("ID", "E", "O", "Y", "S", "MAA status", "Obs ID")
-  }
+  sim_participant_data <- sim_participant_data |>
+    dplyr::select("ID", "E", "L", "R", "S")
+  sim_obs_data <- sim_obs_data |>
+    dplyr::select("ID", "E", "O", "Y", "S", "MAA status", "Obs ID")
 
   return(list(
     obs_data0 = sim_obs_data0,
