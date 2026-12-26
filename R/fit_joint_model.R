@@ -122,447 +122,422 @@ fit_joint_model <- function(
   # bind the non-standard column name referenced as a bare symbol in the
   # bigglm/glm `weight =` formula below, to avoid an R CMD check
   # "no visible binding for global variable" note:
-  `P(S=s|e,l,r,o,y)` <- NULL
+  `P(S=s|e,l,r,o,y)` <- NULL # nolint: object_name_linter.
 
-  # setup
-  {
-    # accumulate the per-iteration log-likelihood in an atomic vector;
-    # index-extension of an atomic vector is a documented guarantee (unlike
-    # tibble row-extension), so this also works for the default
-    # EM_max_iterations = Inf
-    logL_by_iteration <- numeric(0)
+  # setup ----
+  # accumulate the per-iteration log-likelihood in an atomic vector;
+  # index-extension of an atomic vector is a documented guarantee (unlike
+  # tibble row-extension), so this also works for the default infinite
+  # EM_max_iterations
+  log_lik_by_iteration <- numeric(0)
 
-    # starting message
-    {
-      if (verbose) {
-        message(
-          "Starting `fit_joint_model();`, mem used = ",
-          round(lobstr::mem_used() / 10^6), " MB"
-        )
-      }
-    }
-
-    # check for basic errors in the data
-    check_pt_data(participant_level_data)
-
-    # if `Stratum` is not provided in the input data, we create a placeholder:
-    if (!is.element("Stratum", colnames(participant_level_data))) {
-      participant_level_data$Stratum <- "Cohort 1"
-    }
-
-    # identify the set of unique (E,L) combinations and count occurrences
-    {
-      E_L_combinations <-
-        participant_level_data |>
-        dplyr::summarize(
-          .by = c("Stratum", "E", "L"),
-          n_IDs = dplyr::n()
-        )
-    }
-
-    # identify the set of possible seroconversion dates
-    {
-      # omega_hat will be a table of possible seroconversion dates, and their
-      # estimated hazards, etc:
-      omega_hat <-
-        participant_level_data |>
-        build_omega_table(bin_width = bin_width)
-
-      subj_level_possible_data <-
-        participant_level_data |>
-        build_event_date_possibilities_table(omega_hat = omega_hat)
-
-      # here we remove from omega_hat any stratum:seroconversion date
-      # combinations
-      # that aren't in anyone's censoring interval; the best estimate for hazard
-      # in those cases is 0, which will drop out of all subsequent calculations:
-      omega_hat <- omega_hat |>
-        dplyr::semi_join(
-          subj_level_possible_data,
-          by = c("Stratum", "S")
-        )
-
-      # here we enumerate all possible (T,Y) combinations (this tibble gets
-      # large):
-      obs_data_possibilities <-
-        obs_level_data |>
-        dplyr::select("ID", "Y", "O") |>
-        dplyr::left_join(
-          subj_level_possible_data |> dplyr::select("ID", "S"),
-          by = "ID"
-        ) |>
-        dplyr::mutate("T" = (.data$O - .data$S) / lubridate::ddays(365)) |>
-        dplyr::select(-"O")
-    }
-
-    # count the number of participants definitely at risk of seroconversion
-    # (i.e. between E and L) for each time point S:
-    {
-      omega_hat <- omega_hat |>
-        dplyr::left_join(
-          E_L_combinations,
-          by = "Stratum"
-        ) |>
-        dplyr::summarize(
-          .by = c("Stratum", "S"),
-          "n_definitely_at_risk" =
-            denom_offset +
-              sum(.data$n_IDs[.data$E <= .data$S & .data$S < .data$L])
-        )
-    }
+  # starting message
+  if (verbose) {
+    cli::cli_inform(paste0(
+      "Starting `fit_joint_model();`, mem used = ",
+      round(lobstr::mem_used() / 10^6), " MB"
+    ))
   }
 
-  # Initial estimates of omega and theta
-  {
-    # initial guess for S
-    {
-      participant_level_data <- participant_level_data |>
-        dplyr::mutate(
-          "S_hat - E" = initial_S_estimate_location * (.data$R - .data$L) +
-            (.data$L - .data$E)
-        )
-      # This duration is computed directly, since computing S_hat first
-      # would result in rounding. There's no need for this level of
-      # precision in calculating initial estimates, but I am leaving as-is
-      # to allow the main-text results to be exactly reproduceable.
-    }
+  # check for basic errors in the data
+  check_pt_data(participant_level_data)
 
-    # Omega
-    {
-      est_hazard_by_stratum <-
-        participant_level_data |>
-        dplyr::summarize(
-          .by = "Stratum",
-          "P(S=s|S>=s,E=e)" =
-            1 - exp(-lubridate::ddays(bin_width) / mean(.data$`S_hat - E`))
-        ) |>
-        # this formula actually computes P(S in [s,s+bin_width]|S>=s), from
-        # the CDF of an exponential dist. with mean parameter estimated using
-        # S_hat - E as approximate event times
+  # if `Stratum` is not provided in the input data, we create a placeholder:
+  if (!is.element("Stratum", colnames(participant_level_data))) {
+    participant_level_data$Stratum <- "Cohort 1"
+  }
 
-        dplyr::mutate("P(S>s|S>=s,E=e)" = 1 - .data$`P(S=s|S>=s,E=e)`)
+  # identify the set of unique (E,L) combinations and count occurrences
+  E_L_combinations <-
+    participant_level_data |>
+    dplyr::summarize(
+      .by = c("Stratum", "E", "L"),
+      n_IDs = dplyr::n()
+    )
 
-      omega_hat <- omega_hat |>
-        dplyr::left_join(
-          est_hazard_by_stratum,
-          by = "Stratum"
-        )
-    }
+  # identify the set of possible seroconversion dates
+  # omega_hat will be a table of possible seroconversion dates, and their
+  # estimated hazards, etc:
+  omega_hat <-
+    participant_level_data |>
+    build_omega_table(bin_width = bin_width)
 
-    # Theta
-    {
-      obs_level_data <- obs_level_data |>
-        dplyr::select(-any_of("E")) |>
-        dplyr::left_join(
-          participant_level_data |>
-            dplyr::select("ID", "S_hat - E", "E"),
-          by = "ID"
-        ) |>
-        dplyr::mutate(
-          T0 = ((.data$O - .data$E) - (.data$`S_hat - E`)),
-          "T" = .data$T0 / lubridate::ddays(365)
-        ) |>
-        dplyr::select("ID", "T", "Y")
+  subj_level_possible_data <-
+    participant_level_data |>
+    build_event_date_possibilities_table(omega_hat = omega_hat)
 
-      MAA_model <- biglm::bigglm(
-        formula = model_formula,
-        family = stats::binomial(link = "logit"),
-        data = obs_level_data,
-        maxit = glm_maxit,
-        epsilon = glm_tolerance,
-        quiet = TRUE
-      )
-      # quiet = TRUE is used because fitted probabilities numerically 0 or 1 can
-      # easily occur, since p(Y=1|T=t) drops quickly to essentially 0; not a
-      # cause for concern
+  # here we remove from omega_hat any stratum:seroconversion date
+  # combinations
+  # that aren't in anyone's censoring interval; the best estimate for hazard
+  # in those cases is 0, which will drop out of all subsequent calculations:
+  omega_hat <- omega_hat |>
+    dplyr::semi_join(
+      subj_level_possible_data,
+      by = c("Stratum", "S")
+    )
 
-      theta.hat <- stats::coef(MAA_model)
-      mu.hat <- mu_function(theta.hat)
+  # here we enumerate all possible (T,Y) combinations (this tibble gets
+  # large):
+  obs_data_possibilities <-
+    obs_level_data |>
+    dplyr::select("ID", "Y", "O") |>
+    dplyr::left_join(
+      subj_level_possible_data |> dplyr::select("ID", "S"),
+      by = "ID"
+    ) |>
+    dplyr::mutate("T" = (.data$O - .data$S) / lubridate::ddays(365)) |>
+    dplyr::select(-"O")
 
-      if (verbose) {
-        message(
-          "initial estimate for mu = ",
-          round(mu.hat, digits = -log10(EM_toler_est) + 1),
-          "; initial estimate for theta:\n"
-        )
+  # count the number of participants definitely at risk of seroconversion
+  # (i.e. between E and L) for each time point S:
+  omega_hat <- omega_hat |>
+    dplyr::left_join(
+      E_L_combinations,
+      by = "Stratum"
+    ) |>
+    dplyr::summarize(
+      .by = c("Stratum", "S"),
+      "n_definitely_at_risk" =
+        denom_offset +
+        sum(.data$n_IDs[.data$E <= .data$S & .data$S < .data$L])
+    )
 
-        print(theta.hat)
-      }
-    }
+  # Initial estimates of omega and theta ----
+  # initial guess for S
+  participant_level_data <- participant_level_data |>
+    dplyr::mutate(
+      "S_hat - E" = initial_S_estimate_location * (.data$R - .data$L) +
+        (.data$L - .data$E)
+    )
+  # This duration is computed directly, since computing S_hat first
+  # would result in rounding. There's no need for this level of
+  # precision in calculating initial estimates, but I am leaving as-is
+  # to allow the main-text results to be exactly reproduceable.
+
+  # Omega
+  est_hazard_by_stratum <-
+    participant_level_data |>
+    dplyr::summarize(
+      .by = "Stratum",
+      "P(S=s|S>=s,E=e)" = 1 -
+        exp(-lubridate::ddays(bin_width) / mean(.data$`S_hat - E`))
+    ) |>
+    # this formula actually computes P(S in [s,s+bin_width]|S>=s), from
+    # the CDF of an exponential dist. with mean parameter estimated using
+    # S_hat - E as approximate event times
+
+    dplyr::mutate("P(S>s|S>=s,E=e)" = 1 - .data$`P(S=s|S>=s,E=e)`)
+
+  omega_hat <- omega_hat |>
+    dplyr::left_join(
+      est_hazard_by_stratum,
+      by = "Stratum"
+    )
+
+  # Theta
+  obs_level_data <- obs_level_data |>
+    dplyr::select(-any_of("E")) |>
+    dplyr::left_join(
+      participant_level_data |>
+        dplyr::select("ID", "S_hat - E", "E"),
+      by = "ID"
+    ) |>
+    dplyr::mutate(
+      T0 = ((.data$O - .data$E) - (.data$`S_hat - E`)),
+      "T" = .data$T0 / lubridate::ddays(365)
+    ) |>
+    dplyr::select("ID", "T", "Y")
+
+  MAA_model <- biglm::bigglm(
+    formula = model_formula,
+    family = stats::binomial(link = "logit"),
+    data = obs_level_data,
+    maxit = glm_maxit,
+    epsilon = glm_tolerance,
+    quiet = TRUE
+  )
+  # quiet = TRUE is used because fitted probabilities numerically 0 or 1 can
+  # easily occur, since p(Y=1|T=t) drops quickly to essentially 0; not a
+  # cause for concern
+
+  theta_hat <- stats::coef(MAA_model)
+  mu_hat <- mu_function(theta_hat)
+
+  if (verbose) {
+    cli::cli_inform(paste0(
+      "initial estimate for mu = ",
+      round(mu_hat, digits = -log10(EM_toler_est) + 1),
+      "; initial estimate for theta:\n"
+    ))
+
+    print(theta_hat)
   }
 
   # observed-data likelihood function, with terms that cancel out of
   # diff(logLik) formula removed (see Supporting Information A.3)
-  {
-    observed_data_log_likelihood <- function(subj_level_possible_data) {
-      log_L <- subj_level_possible_data |>
-        dplyr::summarize(
-          .by = "ID",
-          "logL_i" = log(sum(.data$`P(Y=y|T=t)` * .data$`P(S=s|E=e)`))
-        ) |>
-        dplyr::summarize(
-          "log_L" = sum(.data$logL_i)
-        )
+  observed_data_log_likelihood <- function(subj_level_possible_data) {
+    log_L <- subj_level_possible_data |>
+      dplyr::summarize(
+        .by = "ID",
+        "logL_i" = log(sum(.data$`P(Y=y|T=t)` * .data$`P(S=s|E=e)`))
+      ) |>
+      dplyr::summarize(
+        "log_L" = sum(.data$logL_i)
+      )
 
-      return(log_L$log_L)
-    }
+    return(log_L$log_L)
   }
 
   # algorithm loop:
   current_iteration <- 0
   while (current_iteration < EM_max_iterations) {
     # progress notifications
-    {
-      current_iteration <- current_iteration + 1
+    current_iteration <- current_iteration + 1
 
-      if (verbose) {
-        message(
-          Sys.time(), ": starting EM iteration (E step) ", current_iteration,
-          "; mem used = ", round(lobstr::mem_used() / 10^6), " MB"
-        )
-      }
+    if (verbose) {
+      cli::cli_inform(paste0(
+        Sys.time(), ": starting EM iteration (E step) ", current_iteration,
+        "; mem used = ", round(lobstr::mem_used() / 10^6), " MB"
+      ))
     }
 
     # E step: calculate distribution of S, given omega, theta, and (E,L,R,O,Y)
-    {
-      # calculate P(S>=l|E=e) for each participant:
-      {
-        E_L_combinations <- E_L_combinations |>
-          dplyr::left_join(
-            omega_hat |> dplyr::select("Stratum", "S", "P(S>s|S>=s,E=e)"),
-            by = "Stratum"
-          ) |>
-          dplyr::summarize(
-            .by = c("Stratum", "E", "L"),
-            "P(S>=l|E=e)" = prod(
-              .data$`P(S>s|S>=s,E=e)`[.data$E <= .data$S & .data$S < .data$L]
-            )
-          )
-        # note: can't add `filter(E <= S, S < L)` before summarize() or we would
-        # lose any (E,L) combinations where E == L.
+    # calculate P(S>=l|E=e) for each participant:
+    E_L_combinations <- E_L_combinations |>
+      dplyr::left_join(
+        omega_hat |> dplyr::select("Stratum", "S", "P(S>s|S>=s,E=e)"),
+        by = "Stratum"
+      ) |>
+      dplyr::summarize(
+        .by = c("Stratum", "E", "L"),
+        "P(S>=l|E=e)" = prod(
+          .data$`P(S>s|S>=s,E=e)`[.data$E <= .data$S & .data$S < .data$L]
+        )
+      )
+    # note: can't add `filter(E <= S, S < L)` before summarize() or we would
+    # lose any (E,L) combinations where E == L.
 
-        participant_level_data <- participant_level_data |>
-          dplyr::select(-dplyr::any_of(c("P(S>=l|E=e)"))) |>
-          dplyr::left_join(
-            E_L_combinations,
-            by = c("Stratum", "E", "L")
-          )
-      }
+    participant_level_data <- participant_level_data |>
+      dplyr::select(-dplyr::any_of(c("P(S>=l|E=e)"))) |>
+      dplyr::left_join(
+        E_L_combinations,
+        by = c("Stratum", "E", "L")
+      )
 
-      # update subj_level_possible_data and obs_data_possibilities:
-      {
-        subj_level_possible_data <-
-          update_possible_subj_data(
-            obs_data_possibilities,
-            MAA_model,
-            participant_level_data,
-            omega_hat
-          )
+    # update subj_level_possible_data and obs_data_possibilities:
+    subj_level_possible_data <-
+      update_possible_subj_data(
+        obs_data_possibilities,
+        MAA_model,
+        participant_level_data,
+        omega_hat
+      )
 
-        obs_data_possibilities <- obs_data_possibilities |>
-          dplyr::select(-dplyr::any_of("P(S=s|e,l,r,o,y)")) |>
-          dplyr::left_join(
-            subj_level_possible_data |>
-              dplyr::select(dplyr::all_of(c("ID", "S", "P(S=s|e,l,r,o,y)"))),
-            by = c("ID", "S")
-          )
-      }
+    obs_data_possibilities <- obs_data_possibilities |>
+      dplyr::select(-dplyr::any_of("P(S=s|e,l,r,o,y)")) |>
+      dplyr::left_join(
+        subj_level_possible_data |>
+          dplyr::select(dplyr::all_of(c("ID", "S", "P(S=s|e,l,r,o,y)"))),
+        by = c("ID", "S")
+      )
 
-      if (verbose) {
-        message("Ending E step.")
-      }
+    if (verbose) {
+      cli::cli_inform("Ending E step.")
     }
 
     # check for convergence
-    {
-      # we check for convergence between the E and M step because it is
-      # convenient to compute the likelihood as part of the E step
+    # we check for convergence between the E and M step because it is
+    # convenient to compute the likelihood as part of the E step
 
-      if (current_iteration > 1) {
-        log_L_old <- log_L
+    if (current_iteration > 1) {
+      log_L_old <- log_L
+    }
+
+    log_L <- observed_data_log_likelihood(subj_level_possible_data)
+
+    log_lik_by_iteration[current_iteration] <- log_L
+
+    if (verbose) {
+      cli::cli_inform(paste0(
+        "observed-data log-likelihood = ",
+        round(log_L, 5)
+      ))
+    }
+
+    if (current_iteration > 1) {
+      diff_log_L <- log_L - log_L_old
+
+      if (is.na(diff_log_L)) {
+        cli::cli_abort("`diff_log_L` = NA")
       }
 
-      log_L <- observed_data_log_likelihood(subj_level_possible_data)
+      if (diff_log_L < 0) {
+        cli::cli_warn(paste(
+          "log-likelihood is decreasing; change = ",
+          diff_log_L
+        ))
+        # note: if denom_offset != 0, we may lose the guarantee of increasing
+        # log likelihood.
+      }
 
-      logL_by_iteration[current_iteration] <- log_L
+      # For algorithm diagnostic purposes, we compute three change metrics
+      # based on the coefficients, but only one is used to determine
+      # convergence, specified in the function inputs; see M step below:
+      diff_coef <- coef_diffs[coef_change_metric]
 
-      if (verbose) message("observed-data log-likelihood = ", round(log_L, 5))
+      converged <- (diff_log_L < EM_toler_loglik) &
+        (is.na(coef_change_metric) | (diff_coef < EM_toler_est))
 
-      if (current_iteration > 1) {
-        diff_log_L <- log_L - log_L_old
-
-        if (is.na(diff_log_L)) stop("`diff_log_L` = NA")
-
-        if (diff_log_L < 0) {
-          warning(paste("log-likelihood is decreasing; change = ", diff_log_L))
-          # note: if denom_offset != 0, we may lose the guarantee of increasing
-          # log likelihood.
+      if (converged) {
+        if (verbose) {
+          cli::cli_inform(paste0(
+            "EM algorithm converged, based on log-likelihood",
+            dplyr::if_else(!is.na(coef_change_metric), " and coefs", ""),
+            ", to ", diff_log_L, " change in log-likelihood, in ",
+            current_iteration, " iterations."
+          ))
         }
 
-        # For algorithm diagnostic purposes, we compute three change metrics
-        # based on the coefficients, but only one is used to determine
-        # convergence, specified in the function inputs; see M step below:
-        diff_coef <- coef_diffs[coef_change_metric]
-
-        converged <- (diff_log_L < EM_toler_loglik) &
-          (is.na(coef_change_metric) | (diff_coef < EM_toler_est))
-
-        if (converged) {
-          if (verbose) {
-            message(
-              "EM algorithm converged, based on log-likelihood",
-              dplyr::if_else(!is.na(coef_change_metric), " and coefs", ""),
-              ", to ", diff_log_L, " change in log-likelihood, in ",
-              current_iteration, " iterations."
-            )
-          }
-
-          break
-        } else {
-          if (verbose) message("Change in log-likelihood = ", diff_log_L)
+        break
+      } else {
+        if (verbose) {
+          cli::cli_inform(paste0("Change in log-likelihood = ", diff_log_L))
         }
       }
     }
 
     # M step: Updated estimation of theta, omega
-    {
-      if (verbose) {
-        message(
-          "Starting M step, mem used = ",
-          round(lobstr::mem_used() / 10^6), " MB"
+    if (verbose) {
+      cli::cli_inform(paste0(
+        "Starting M step, mem used = ",
+        round(lobstr::mem_used() / 10^6), " MB"
+      ))
+    }
+
+    # update omega (hazard model):
+    # sum the estimated at-risk and event probabilities by date:
+    n_events_by_date <-
+      subj_level_possible_data |>
+      dplyr::summarize(
+        .by = c("Stratum", "S"),
+        "n_events" = sum(.data$`P(S=s|e,l,r,o,y)`),
+        "risk_probabilities" = sum(.data$`P(S>=s|e,l,r,o,y)`)
+      )
+
+    if (any(with(n_events_by_date, n_events > risk_probabilities))) {
+      cli::cli_abort("more events than participants at risk")
+    }
+
+    omega_hat <- omega_hat |>
+      dplyr::left_join(n_events_by_date, by = c("S", "Stratum")) |>
+      dplyr::mutate(
+        "n_at_risk" = .data$risk_probabilities + .data$n_definitely_at_risk,
+        "P(S=s|S>=s,E=e)" = dplyr::if_else(
+          .data$n_at_risk == 0,
+          1,
+          .data$n_events / .data$n_at_risk
         )
-      }
+        # if no one is left at risk, estimate the hazard as 1; won't matter
+      ) |>
+      dplyr::select(-c("risk_probabilities", "n_events", "n_at_risk"))
 
-      # update omega (hazard model):
-      {
-        omega_hat_old <- omega_hat
+    # handle numeric stability issues (should not occur if
+    # denom_offset > 0):
+    # this prevents occasional cases where the denominator approaches 0
+    # for the person with the latest seroconversion window
 
-        # sum the estimated at-risk and event probabilities by date:
-        n_events_by_date <-
-          subj_level_possible_data |>
-          dplyr::summarize(
-            .by = c("Stratum", "S"),
-            "n_events" = sum(.data$`P(S=s|e,l,r,o,y)`),
-            "risk_probabilities" = sum(.data$`P(S>=s|e,l,r,o,y)`)
-          )
+    to_fix <- (omega_hat$"P(S=s|S>=s,E=e)" > 1) |
+      is.na(omega_hat$"P(S=s|S>=s,E=e)")
+    if (any(to_fix)) {
+      cli::cli_inform(paste0(
+        "Fixing ", sum(to_fix), " value(s) of omega_hat with NaNs."
+      ))
+      omega_hat$"P(S=s|S>=s,E=e)"[to_fix] <- 1
+    }
 
-        if (any(with(n_events_by_date, n_events > risk_probabilities))) {
-          stop("more events than participants at risk")
-        }
+    # compute P(S>s|S>=s,E=e) from P(S=s|S>=s,E=e):
+    omega_hat <- omega_hat |>
+      dplyr::mutate("P(S>s|S>=s,E=e)" = 1 - .data$`P(S=s|S>=s,E=e)`)
 
-        omega_hat <- omega_hat |>
-          dplyr::left_join(n_events_by_date, by = c("S", "Stratum")) |>
-          dplyr::mutate(
-            "n_at_risk" = .data$risk_probabilities + .data$n_definitely_at_risk,
-            "P(S=s|S>=s,E=e)" = dplyr::if_else(
-              .data$n_at_risk == 0,
-              1,
-              .data$n_events / .data$n_at_risk
-            )
-            # if no one is left at risk, estimate the hazard as 1; won't matter
-          ) |>
-          dplyr::select(-c("risk_probabilities", "n_events", "n_at_risk"))
+    # update theta (model of MAA classifications, Y~T):
+    MAA_model <- try(biglm::bigglm(
+      family = stats::binomial(link = "logit"),
+      maxit = glm_maxit,
+      quiet = TRUE,
+      epsilon = glm_tolerance,
+      start = theta_hat,
+      formula = model_formula,
+      data = obs_data_possibilities,
+      weight = ~`P(S=s|e,l,r,o,y)`
+    ))
 
-        # handle numeric stability issues (should not occur if
-        # denom_offset > 0):
-        {
-          # this prevents occasional cases where the denominator approaches 0
-          # for the person with the latest seroconversion window
+    if (inherits(MAA_model, "try-error")) {
+      MAA_model <- stats::glm(
+        family = stats::quasibinomial(link = "logit"),
+        maxit = glm_maxit,
+        epsilon = glm_tolerance,
+        start = theta_hat,
+        formula = model_formula,
+        data = obs_data_possibilities,
+        weight = `P(S=s|e,l,r,o,y)`
+      )
+    }
 
-          to_fix <- (omega_hat$"P(S=s|S>=s,E=e)" > 1) |
-            is.na(omega_hat$"P(S=s|S>=s,E=e)")
-          if (any(to_fix)) {
-            message("Fixing ", sum(to_fix), " value(s) of omega_hat with NaNs.")
-            omega_hat$"P(S=s|S>=s,E=e)"[to_fix] <- 1
-          }
-        }
+    mu_hat_old <- mu_hat
+    mu_hat <- mu_function(stats::coef(MAA_model))
 
-        # compute P(S>s|S>=s,E=e) from P(S=s|S>=s,E=e):
-        omega_hat <- omega_hat |>
-          dplyr::mutate("P(S>s|S>=s,E=e)" = 1 - .data$`P(S=s|S>=s,E=e)`)
-      }
-
-      # update theta (model of MAA classifications, Y~T):
-      {
-        MAA_model <- try(biglm::bigglm(
-          family = stats::binomial(link = "logit"),
-          maxit = glm_maxit,
-          quiet = TRUE,
-          epsilon = glm_tolerance,
-          start = theta.hat,
-          formula = model_formula,
-          data = obs_data_possibilities,
-          weight = ~`P(S=s|e,l,r,o,y)`
-        ))
-
-        if (inherits(MAA_model, "try-error")) {
-          MAA_model <- stats::glm(
-            family = stats::quasibinomial(link = "logit"),
-            maxit = glm_maxit,
-            epsilon = glm_tolerance,
-            start = theta.hat,
-            formula = model_formula,
-            data = obs_data_possibilities,
-            weight = `P(S=s|e,l,r,o,y)`
-          )
-        }
-
-        mu.hat_old <- mu.hat
-        mu.hat <- mu_function(stats::coef(MAA_model))
-
-        # we calculate three measures of change in the regression model here;
-        # only one is used to assess convergence though ("max abs rel diff
-        # coefs", by default):
-        coef_diffs <-
-          c(
-            "diff mu" =
-              as.numeric(abs(mu.hat - mu.hat_old)),
-            "max abs diff coefs" =
-              max(abs(stats::coef(MAA_model) - theta.hat)),
-            "max abs rel diff coefs" =
-              max(abs(stats::coef(MAA_model) - theta.hat) / abs(theta.hat))
-          )
-
-        theta.hat <- stats::coef(MAA_model)
-      }
-
-      # report new parameter estimates:
-      if (verbose) {
-        message(
-          "Ending M step; mu = ",
-          round(mu.hat, digits = -log10(EM_toler_est) + 1),
-          "; theta = \n"
+    # we calculate three measures of change in the regression model here;
+    # only one is used to assess convergence though ("max abs rel diff
+    # coefs", by default):
+    coef_diffs <-
+      c(
+        "diff mu" = as.numeric(abs(mu_hat - mu_hat_old)),
+        "max abs diff coefs" = max(abs(stats::coef(MAA_model) - theta_hat)),
+        "max abs rel diff coefs" = max(
+          abs(stats::coef(MAA_model) - theta_hat) / abs(theta_hat)
         )
+      )
 
-        print(theta.hat)
+    theta_hat <- stats::coef(MAA_model)
 
-        message("\nChange in mu = ", coef_diffs["diff mu"])
-        message("Max change in theta = ", coef_diffs["max abs diff coefs"])
-        message(
-          "Max relative change in theta = ",
-          coef_diffs["max abs rel diff coefs"]
-        )
-      }
+    # report new parameter estimates:
+    if (verbose) {
+      cli::cli_inform(paste0(
+        "Ending M step; mu = ",
+        round(mu_hat, digits = -log10(EM_toler_est) + 1),
+        "; theta = \n"
+      ))
+
+      print(theta_hat)
+
+      cli::cli_inform(paste0("\nChange in mu = ", coef_diffs["diff mu"]))
+      cli::cli_inform(paste0(
+        "Max change in theta = ", coef_diffs["max abs diff coefs"]
+      ))
+      cli::cli_inform(paste0(
+        "Max relative change in theta = ",
+        coef_diffs["max abs rel diff coefs"]
+      ))
     }
 
     if (current_iteration == EM_max_iterations) {
-      warning("Maximum iterations reached without convergence.")
+      cli::cli_warn("Maximum iterations reached without convergence.")
     }
   }
 
 
-  names(mu.hat) <- NULL # otherwise it will be named "(Intercept)"
+  names(mu_hat) <- NULL # otherwise it will be named "(Intercept)"
 
   to_return <- list(
-    Theta = theta.hat,
-    Mu = mu.hat,
+    Theta = theta_hat,
+    Mu = mu_hat,
     Omega = omega_hat,
     converged = as.numeric(converged),
     iterations = current_iteration,
     convergence_metrics = c("diff logL" = diff_log_L, coef_diffs),
     convergence_stats = dplyr::tibble(
-      Iteration = seq_along(logL_by_iteration),
-      logL = logL_by_iteration
+      Iteration = seq_along(log_lik_by_iteration),
+      logL = log_lik_by_iteration
     )
   )
 

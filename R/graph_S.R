@@ -6,7 +6,7 @@
 #' @returns a [ggplot2::ggplot]
 #' @keywords internal
 graph_S <- function(
-  subject_level_data_possibilities,
+  subject_level_data_possibilities, # nolint: object_length_linter.
   id = 1
 ) {
   subject_level_data_possibilities |>

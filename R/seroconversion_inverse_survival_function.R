@@ -23,6 +23,7 @@
 #' seroconversion (in years)
 ###############################################################################
 
+# nolint next: object_length_linter.
 seroconversion_inverse_survival_function <- function(
   u,
   e,
@@ -40,8 +41,6 @@ seroconversion_inverse_survival_function <- function(
     return(root)
   } else {
     value <- e + (-log(u) / hazard_alpha)
-    # equivalent:
-    # value = e + qexp(p = u, rate = hazard_alpha, lower.tail = FALSE)
     return(value)
   }
 }

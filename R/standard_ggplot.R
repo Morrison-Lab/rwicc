@@ -19,7 +19,6 @@ standard_ggplot <- function(data) {
     ggplot2::scale_shape_discrete(name = "") +
     ggplot2::theme(
       panel.border = element_blank(),
-      # panel.grid.major = element_blank(),
       panel.grid.minor = element_blank(),
       axis.line = element_line(colour = "black"),
       legend.position = "bottom",

@@ -61,9 +61,9 @@
 #' @importFrom ggplot2 element_blank element_line element_text
 #' @importFrom scales label_parse
 plot_phi_curves <- function(theta_true,
-                            theta.hat_joint,
-                            theta.hat_midpoint,
-                            theta.hat_uniform) {
+                            theta.hat_joint, # nolint: object_name_linter.
+                            theta.hat_midpoint, # nolint: object_name_linter.
+                            theta.hat_uniform) { # nolint: object_name_linter.
   mu_true <- compute_mu(theta_true)
   mu_est_EM <- compute_mu(theta.hat_joint)
   mu_est_midpoint <- compute_mu(theta.hat_midpoint)
@@ -105,7 +105,7 @@ plot_phi_curves <- function(theta_true,
   lwd1 <- 1
 
 
-  plot2 <- ggplot2::ggplot(data = NULL) +
+  ggplot2::ggplot(data = NULL) +
     ggplot2::geom_function(
       fun = phi_true,
       lwd = lwd1,
@@ -140,13 +140,8 @@ plot_phi_curves <- function(theta_true,
       axis.line = ggplot2::element_line(colour = "black")
     ) +
     ggplot2::theme(
-      # axis.title.x = ggplot2::element_text(size = 20),
-      # axis.text.x = ggplot2::element_text(size = 14),
-      # axis.title.y = ggplot2::element_text(size = 18),
-      # axis.text.y = ggplot2::element_text(size = 14),
       legend.text.align = 1,
       legend.box.just = "right",
-      # legend.text = ggplot2::element_text(size = 16),
       legend.position = c(.65, .85),
       legend.title = ggplot2::element_blank()
     )
